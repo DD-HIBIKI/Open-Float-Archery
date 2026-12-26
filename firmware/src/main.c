@@ -287,16 +287,18 @@ static void stop_pdm(void)
  * packet rate is unchanged because frames-per-notification did not move.
  */
 #define OPENFLOAT_BLE_LIVE_FRAME_SIZE 26
+#define OPENFLOAT_BLE_LIVE_FULL_ACCEL_FRAME_SIZE 29
 /*
  * The live frame type byte selects the payload layout. Type 1 is the legacy
  * 20-byte live sample without gyro; type 8 is the 26-byte live sample with
- * gyro. The gyro variant needs a type of its own because type 2 is already
- * the 29-byte live shot event in build_openfloat_shot_binary().
+ * gyro and int8 deci-g accel; type 9 is the 29-byte live sample with gyro and
+ * full-precision int16 1 mg/LSB accel (6 x 29 = 174 B <= 209 B MTU payload).
  */
 #define OPENFLOAT_BLE_LIVE_TYPE_WITH_GYRO 8
+#define OPENFLOAT_BLE_LIVE_TYPE_FULL_ACCEL 9
 #define OPENFLOAT_BLE_FRAMES_PER_NOTIFICATION 6
 #define OPENFLOAT_BLE_NOTIFY_PAYLOAD_SIZE \
-	(OPENFLOAT_BLE_LIVE_FRAME_SIZE * OPENFLOAT_BLE_FRAMES_PER_NOTIFICATION)
+	(OPENFLOAT_BLE_LIVE_FULL_ACCEL_FRAME_SIZE * OPENFLOAT_BLE_FRAMES_PER_NOTIFICATION)
 #define OPENFLOAT_CONN_INTERVAL_MIN 6  /* 7.5 ms */
 #define OPENFLOAT_CONN_INTERVAL_MAX 6  /* 7.5 ms */
 #define OPENFLOAT_CONN_LATENCY 0
@@ -648,9 +650,11 @@ static void trace_freeze_work_handler(struct k_work *work)
 	if (frozen && !atomic_get(&poweroff_pending)) k_work_reschedule(&trace_persist_work, K_NO_WAIT);
 }
 
-static void schedule_trace_freeze(uint32_t shot_id_value)
+static void schedule_trace_freeze(uint32_t shot_id_value, int64_t release_at_ms)
 {
-	uint32_t release_ms = k_uptime_get_32();
+	int64_t now_ms = k_uptime_get();
+	int64_t due_ms = release_at_ms + (int64_t)follow_through_ms;
+	int64_t delay_ms = due_ms > now_ms ? (due_ms - now_ms) : 0;
 	k_mutex_lock(&trace_mutex, K_FOREVER);
 	bool frozen = false;
 	if (trace_freeze_pending) {
@@ -660,13 +664,13 @@ static void schedule_trace_freeze(uint32_t shot_id_value)
 
 	trace_freeze_shot_id = shot_id_value;
 	trace_freeze_slot = shot_id_value % TRACE_RAM_SLOTS;
-	trace_release_ms = release_ms;
-	trace_freeze_due_ms = k_uptime_get() + follow_through_ms;
+	trace_release_ms = (uint32_t)release_at_ms;
+	trace_freeze_due_ms = due_ms;
 	trace_freeze_pending = true;
 	stored_traces[trace_freeze_slot].shot_id = shot_id_value;
 	stored_traces[trace_freeze_slot].count = 0;
 	trace_persist_forget(&trace_writes, trace_freeze_slot);
-	k_work_reschedule(&trace_freeze_work, K_MSEC(follow_through_ms));
+	k_work_reschedule(&trace_freeze_work, K_MSEC(delay_ms));
 	k_mutex_unlock(&trace_mutex);
 	if (frozen) k_work_reschedule(&trace_persist_work, K_NO_WAIT);
 }
@@ -2356,6 +2360,60 @@ static void build_openfloat_live_binary(uint8_t frame[OPENFLOAT_BLE_LIVE_FRAME_S
 }
 
 /*
+ * Build one 29-byte full-precision live frame (type 9, P0-2 CMKD):
+ *   0..1   'O' 'F'
+ *   2      protocol version (2)
+ *   3      type (9 = live sample with gyro + int16 1 mg/LSB accel)
+ *   4..5   sequence u16 LE
+ *   6..7   dt_us u16 LE
+ *   8..13  accel int16 x3 LE (1 mg/LSB, +/-32.767 g)
+ *   14..21 quaternion int16 x4 LE (Q10k)
+ *   22     microphone envelope u8
+ *   23..28 gyro int16 x3 LE (Q4, 1/16 deg/s)
+ */
+static volatile bool ble_full_accel_enabled;
+
+static void build_openfloat_live_full_accel_binary(
+	uint8_t frame[OPENFLOAT_BLE_LIVE_FULL_ACCEL_FRAME_SIZE],
+	uint32_t sequence,
+	uint32_t dt_us,
+	const struct vec3 *accel,
+	const struct vec3 *gyro,
+	const struct quat *q,
+	uint16_t flags)
+{
+	(void)flags;
+
+	memset(frame, 0, OPENFLOAT_BLE_LIVE_FULL_ACCEL_FRAME_SIZE);
+	frame[0] = 'O';
+	frame[1] = 'F';
+	frame[2] = 2; /* protocol version */
+	frame[3] = OPENFLOAT_BLE_LIVE_TYPE_FULL_ACCEL;
+	put_u16_le(frame, 4, (uint16_t)sequence);
+	put_u16_le(frame, 6, (uint16_t)dt_us);
+	put_u16_le(frame, 8, (uint16_t)clamp_i16(scale_float(accel->x, SCALE_MG)));
+	put_u16_le(frame, 10, (uint16_t)clamp_i16(scale_float(accel->y, SCALE_MG)));
+	put_u16_le(frame, 12, (uint16_t)clamp_i16(scale_float(accel->z, SCALE_MG)));
+	put_u16_le(frame, 14, (uint16_t)clamp_i16(scale_float(q->w, 10000.0f)));
+	put_u16_le(frame, 16, (uint16_t)clamp_i16(scale_float(q->x, 10000.0f)));
+	put_u16_le(frame, 18, (uint16_t)clamp_i16(scale_float(q->y, 10000.0f)));
+	put_u16_le(frame, 20, (uint16_t)clamp_i16(scale_float(q->z, 10000.0f)));
+
+	int val_raw = (int)(audio_peak_raw / AUDIO_BLE_SCALE_DIVISOR);
+	if (val_raw < 0) {
+		val_raw = 0;
+	}
+	if (val_raw > 255) {
+		val_raw = 255;
+	}
+	frame[22] = (uint8_t)val_raw;
+
+	put_u16_le(frame, 23, (uint16_t)clamp_i16(scale_float(gyro->x, SCALE_GYRO_DPS_Q4)));
+	put_u16_le(frame, 25, (uint16_t)clamp_i16(scale_float(gyro->y, SCALE_GYRO_DPS_Q4)));
+	put_u16_le(frame, 27, (uint16_t)clamp_i16(scale_float(gyro->z, SCALE_GYRO_DPS_Q4)));
+}
+
+/*
  * Build a shot frame in the same envelope as the live frame. type 2 is
  * a real shot event (the browser logs it); type 3 is a count-sync sent on
  * subscribe so the persisted lifetime count displays without logging a shot.
@@ -2626,6 +2684,16 @@ static ssize_t handle_openfloat_control(struct bt_conn *conn,
 			printk("# BLE control: invalid auto sleep command '%s'\n", command);
 			return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
 		}
+	} else if (!strncmp(command, "fullaccel:", strlen("fullaccel:"))) {
+		uint32_t value;
+		if (openfloat_parse_u32(command + strlen("fullaccel:"), &value) && value <= 1) {
+			ble_full_accel_enabled = (value == 1);
+			printk("# BLE control: full 1mg accel live frames %s\n",
+			       ble_full_accel_enabled ? "ON (type 9, 29B)" : "OFF (type 8, 26B)");
+		} else {
+			printk("# BLE control: invalid fullaccel command '%s'\n", command);
+			return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+		}
 	} else if (!strncmp(command, "reboot", strlen("reboot"))) {
 		/* Lets an OTA update finish without a debug probe: MCUboot swaps the
 		 * pending image in on the next reset. */
@@ -2725,6 +2793,7 @@ static void openfloat_live_ccc_changed(const struct bt_gatt_attr *attr,
 		stored_shot_upload_attempts = 0;
 		stored_shot_upload_requested = true;
 	} else {
+		ble_full_accel_enabled = false;
 		stored_shot_upload_in_progress = false;
 		stored_shot_upload_sent_ms = 0;
 		stored_shot_upload_attempts = 0;
@@ -2910,6 +2979,7 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 	printk("# BLE disconnected: reason %u\n", reason);
 	k_mutex_lock(&control_mutex, K_FOREVER);
 	ble_notify_enabled = false;
+	ble_full_accel_enabled = false;
 	stored_shot_upload_in_progress = false;
 	stored_shot_upload_sent_ms = 0;
 	stored_shot_upload_attempts = 0;
@@ -3442,7 +3512,8 @@ int main(void)
 				 */
 				stored_shot_append(&last_shot_record);
 				if (buffer_rate_hz > 0) {
-					schedule_trace_freeze(release.shot_id);
+					schedule_trace_freeze(release.shot_id,
+							      shot_trigger.at_ms);
 				}
 
 				led_shot_until_ms = k_uptime_get() + LED_SHOT_PULSE_MS;
@@ -3514,17 +3585,33 @@ int main(void)
 			}
 
 			if ((telemetry_sequence % ble_stream_divider) == 0) {
-				offset = ble_payload_frames *
-					 OPENFLOAT_BLE_LIVE_FRAME_SIZE;
-				build_openfloat_live_binary(
-					&ble_payload[offset],
-					telemetry_sequence, OUTPUT_DT_US * ble_stream_divider,
-					&avg_accel, &avg_gyro, &q, flags);
+				static bool batch_full_accel;
+				const bool use_full_accel = ble_full_accel_enabled;
+				const size_t frame_sz = use_full_accel
+					? OPENFLOAT_BLE_LIVE_FULL_ACCEL_FRAME_SIZE
+					: OPENFLOAT_BLE_LIVE_FRAME_SIZE;
+				if (ble_payload_frames > 0 && batch_full_accel != use_full_accel) {
+					ble_payload_frames = 0;
+				}
+				batch_full_accel = use_full_accel;
+				offset = ble_payload_frames * frame_sz;
+				if (use_full_accel) {
+					build_openfloat_live_full_accel_binary(
+						&ble_payload[offset],
+						telemetry_sequence, OUTPUT_DT_US * ble_stream_divider,
+						&avg_accel, &avg_gyro, &q, flags);
+				} else {
+					build_openfloat_live_binary(
+						&ble_payload[offset],
+						telemetry_sequence, OUTPUT_DT_US * ble_stream_divider,
+						&avg_accel, &avg_gyro, &q, flags);
+				}
 				ble_payload_frames++;
 				if (ble_payload_frames >=
 				    OPENFLOAT_BLE_FRAMES_PER_NOTIFICATION) {
 					notify_openfloat_live_binary(
-						ble_payload, sizeof(ble_payload),
+						ble_payload,
+						frame_sz * ble_payload_frames,
 						ble_payload_frames);
 					ble_payload_frames = 0;
 				}
